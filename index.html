@@ -8,16 +8,19 @@
   html, body { margin:0; height:100%; background:#000; overflow:hidden; font-family:sans-serif; }
   #stage { width:100vw; height:100vh; display:block; background:#000; }
   #overlay { position:fixed; left:12px; top:12px; color:#0f0; font-size:14px; line-height:1.4; text-shadow:0 0 4px #000; pointer-events:none; }
-  #controls { position:fixed; left:12px; bottom:12px; display:flex; gap:8px; }
+  #controls { position:fixed; left:12px; bottom:12px; display:flex; gap:8px; flex-wrap:wrap; }
   button { background:#222; color:#fff; border:1px solid #555; border-radius:6px; padding:8px 12px; font-size:14px; }
   button:active { background:#444; }
   #file { color:#fff; }
+  #urlInput { background:#222; color:#fff; border:1px solid #555; border-radius:6px; padding:8px 12px; font-size:14px; width:260px; }
 </style>
 </head>
 <body>
 <canvas id="stage"></canvas>
 <div id="overlay">hazır</div>
 <div id="controls">
+  <input id="urlInput" type="text" placeholder="video MP4 URL">
+  <button id="loadUrlBtn">URL Yükle</button>
   <input id="file" type="file" accept="video/mp4">
   <button id="playBtn" disabled>Oynat</button>
   <button id="stopBtn" disabled>Durdur</button>
@@ -27,19 +30,18 @@
 const canvas = document.getElementById('stage);
 const ctx = canvas.getContext('2d', { alpha: false });
 const overlay = document.getElementById('overlay);
-const fileInput = document.getElementById('file');
+const fileInput = document.getElementById('file);
 const playBtn = document.getElementById('playBtn);
 const stopBtn = document.getElementById('stopBtn);
+const urlInput = document.getElementById('urlInput);
+const loadUrlBtn = document.getElementById('loadUrlBtn);
 
 let videoTrack = null;
 let audioTrack = null;
 let decoder = null;
-let audioContext = null;
 let frameQueue = [];
 let playing = false;
 let startPerf = 0;
-let pendingFrames = 0;
-let dropped = 0;
 
 function setOverlay(t) { overlay.textContent = t; }
 
@@ -52,10 +54,14 @@ resize();
 
 async function loadFromUrl(url) {
   setOverlay('url okunuyor...');
-  const res = await fetch(url);
-  if (!res.ok) { setOverlay('url hatası: ' + res.status); return; }
-  const buf = await res.arrayBuffer();
-  await processBuffer(buf);
+  try {
+    const res = await fetch(url);
+    if (!res.ok) { setOverlay('url hatası: ' + res.status); return; }
+    const buf = await res.arrayBuffer();
+    await processBuffer(buf);
+  } catch (e) {
+    setOverlay('url hatası: ' + e.message);
+  }
 }
 
 async function processBuffer(buf) {
@@ -100,7 +106,7 @@ async function processBuffer(buf) {
   frameQueue = [];
   for (const s of videoSamples) {
     const chunk = new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: s.cts * 1000, duration: s.duration * 1000, data: s.data });
-    try { decoder.decode(chunk); } catch (e) { dropped++; }
+    try { decoder.decode(chunk); } catch (e) { /* drop */ }
   }
   await decoder.flush();
   if (audioTrack && audioSamples.length) {
@@ -118,10 +124,13 @@ fileInput.addEventListener('change', async () => {
   await processBuffer(buf);
 });
 
-// URL param: ?url=https://example.com/video.mp4
-const params = new URLSearchParams(window.location.search);
-const videoUrl = params.get('url);
-if (videoUrl) loadFromUrl(videoUrl);
+loadUrlBtn.addEventListener('click', () => {
+  const u = urlInput.value.trim();
+  if (u) loadFromUrl(u);
+});
+urlInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') loadUrlBtn.click();
+});
 
 function onFrame(frame) {
   frameQueue.push(frame);
@@ -157,7 +166,7 @@ function draw(frame) {
   const dw = vw * scale, dh = vh * scale;
   const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
   ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, cw, ch);
+  ctx.fillRect(0, 0, cw, ch);
   ctx.drawImage(frame, dx, dy, dw, dh);
 }
 
