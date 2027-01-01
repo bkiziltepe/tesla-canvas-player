@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tesla Canvas Player</title>
+<style>
+  html, body { margin:0; height:100%; background:#000; overflow:hidden; font-family:sans-serif; }
+  #stage { width:100vw; height:100vh; display:block; background:#000; }
+  #overlay { position:fixed; left:12px; top:12px; color:#0f0; font-size:14px; line-height:1.4; text-shadow:0 0 4px #000; pointer-events:none; }
+  #controls { position:fixed; left:12px; bottom:12px; display:flex; gap:8px; }
+  button { background:#222; color:#fff; border:1px solid #555; border-radius:6px; padding:8px 12px; font-size:14px; }
+  button:active { background:#444; }
+  #file { color:#fff; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="overlay">hazır</div>
+<div id="controls">
+  <input id="file" type="file" accept="video/mp4">
+  <button id="playBtn" disabled>Oynat</button>
+  <button id="stopBtn" disabled>Durdur</button>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/mp4box@0.5.2/dist/mp4box.all.min.js"></script>
+<script>
+const canvas = document.getElementById('stage);
+const ctx = canvas.getContext('2d', { alpha: false });
+const overlay = document.getElementById('overlay);
+const fileInput = document.getElementById('file);
+const playBtn = document.getElementById('playBtn);
+const stopBtn = document.getElementById('stopBtn);
+
+let videoTrack = null;
+let audioTrack = null;
+let decoder = null;
+let audioContext = null;
+let audioBuffer = null;
+let audioSource = null;
+let frameQueue = [];
+let playing = false;
+let startPerf = 0;
+let audioStart = 0;
+let pendingFrames = 0;
+let dropped = 0;
+
+function setOverlay(t) { overlay.textContent = t; }
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+fileInput.addEventListener('change', async () => {
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return;
+  stopPlayback();
+  setOverlay('dosya okunuyor...');
+  const buf = await file.arrayBuffer();
+  const mp4 = MP4Box.createFile(false);
+  let infoReady = null;
+  const infoPromise = new Promise(r => infoReady = r);
+  mp4.onReady = (info) => infoReady(info);
+  mp4.onError = (e) => infoReady(null);
+  // mp4box needs chunked append with offset
+  const u8 = new Uint8Array(buf);
+  u8.buffer.fileStart = 0;
+  mp4.appendBuffer(u8.buffer);
+  mp4.flush();
+  const info = await infoPromise;
+  if (!info) { setOverlay('mp4 okunamadı'); return; }
+  videoTrack = info.tracks.find(t => t.type === 'video') || null;
+  audioTrack = info.tracks.find(t => t.type === 'audio') || null;
+  if (!videoTrack) { setOverlay('video track yok'); return; }
+  const codec = videoTrack.codec || '';
+  setOverlay('codec: ' + codec + ' | ' + videoTrack.video.width + 'x' + videoTrack.video.height);
+  // configure decoder
+  const desc = videoTrack.description || null;
+  let config = { codec: codec };
+  if (desc) {
+    // description is Uint8Array from mp4box
+    config.description = desc;
+  }
+  try {
+    decoder = new VideoDecoder({ output: onFrame, error: (e) => setOverlay('decoder hatası: ' + e.message) });
+    decoder.configure(config);
+  } catch (e) {
+    setOverlay('WebCodecs yok: ' + e.message);
+    return;
+  }
+  // extract samples
+  mp4.setExtractionOptions(videoTrack.id, 'video', { nbSamples: 100000 });
+  if (audioTrack) mp4.setExtractionOptions(audioTrack.id, 'audio', { nbSamples: 100000 });
+  let videoSamples = [];
+  let audioSamples = [];
+  mp4.onSamples = (id, user, samples) => {
+    if (user === 'video') videoSamples = samples;
+    else if (user === 'audio') audioSamples = samples;
+  };
+  mp4.start();
+  // wait a tick for samples
+  await new Promise(r => setTimeout(r, 50));
+  // decode all video samples into queue (timestamp in microseconds)
+  frameQueue = [];
+  for (const s of videoSamples) {
+    const chunk = new EncodedVideoChunk({ type: s.is_sync ? 'key' : 'delta', timestamp: s.cts * 1000, duration: s.duration * 1000, data: s.data });
+    try { decoder.decode(chunk); } catch (e) { dropped++; }
+  }
+  await decoder.flush();
+  // audio: build AudioBuffer from raw samples if possible
+  if (audioTrack && audioSamples.length) {
+    try {
+      audioContext = new (window.AudioContext || window.webkitAudioContext)();
+      const rate = audioTrack.audio.sample_rate;
+      const channels = audioTrack.audio.channel_count;
+      const total = audioSamples.reduce((a, s) => a + s.data.byteLength / (2 * channels), 0); // assume 16-bit
+      // simpler: use Web Audio decodeAudioData on a WAV-less approach is hard; skip detailed audio, mark ready
+      setOverlay(overlay.textContent + ' | ses track var ama ham PCM birleştirme sadeleştirildi, istersen ekleriz.');
+    } catch (e) { setOverlay(overlay.textContent + ' | ses başlatılamadı'); }
+  }
+  playBtn.disabled = false;
+  stopBtn.disabled = false;
+  setOverlay(overlay.textContent + ' | kareler: ' + frameQueue.length);
+});
+
+function onFrame(frame) {
+  frameQueue.push(frame);
+}
+
+async function play() {
+  if (!decoder || frameQueue.length === 0) return;
+  playing = true;
+  startPerf = performance.now();
+  audioStart = audioContext ? audioContext.currentTime : 0;
+  pump();
+}
+
+function pump() {
+  if (!playing) return;
+  const now = performance.now() - startPerf;
+  while (frameQueue.length && frameQueue[0].timestamp / 1000 <= now + 30) {
+    const f = frameQueue.shift();
+    draw(f);
+    f.close();
+  }
+  if (frameQueue.length === 0) {
+    playing = false;
+    setOverlay('bitti, kare: ' + (frameQueue.length));
+    return;
+  }
+  requestAnimationFrame(pump);
+}
+
+function draw(frame) {
+  const vw = frame.displayWidth, vh = frame.displayHeight;
+  const cw = canvas.width, ch = canvas.height;
+  const scale = Math.min(cw / vw, ch / vh);
+  const dw = vw * scale, dh = vh * scale;
+  const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, cw, ch);
+  ctx.drawImage(frame, dx, dy, dw, dh);
+}
+
+function stopPlayback() {
+  playing = false;
+  frameQueue.forEach(f => { try { f.close(); } catch(e){} });
+  frameQueue = [];
+  if (decoder) { try { decoder.close(); } catch(e){} decoder = null; }
+  playBtn.disabled = true;
+  stopBtn.disabled = true;
+}
+
+playBtn.addEventListener('click', play);
+stopBtn.addEventListener('click', stopPlayback);
+</script>
+</body>
+</html>
